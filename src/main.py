@@ -13,127 +13,8 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from core.ai import LoreClient, LoreEntry
+from core.ai import LoreClient, LoreEntry, merge_entries
 from core.wiki import get_lore_sections
-
-
-def validate_entry(item: dict[str, Any]) -> LoreEntry:
-    if hasattr(LoreEntry, "model_validate"):
-        return LoreEntry.model_validate(item)
-    return LoreEntry.parse_obj(item)  # type: ignore[attr-defined]
-
-
-def dump_entry(entry: LoreEntry) -> dict[str, Any]:
-    if hasattr(entry, "model_dump"):
-        return entry.model_dump()
-    return entry.dict()  # type: ignore[attr-defined]
-
-
-def init_db(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS lore_cache (
-            cache_key TEXT PRIMARY KEY,
-            title TEXT NOT NULL,
-            author TEXT NOT NULL,
-            cutoff TEXT NOT NULL,
-            source_tier TEXT NOT NULL,
-            sources_json TEXT NOT NULL,
-            entries_json TEXT NOT NULL
-        )
-        """
-    )
-    conn.commit()
-    return conn
-
-
-def make_cache_key(
-    title: str, author: str, cutoff: str, wiki_url: str, terms: list[str]
-) -> str:
-    payload = json.dumps(
-        {
-            "title": title.strip().lower(),
-            "author": author.strip().lower(),
-            "cutoff": cutoff.strip().lower(),
-            "wiki_url": wiki_url.strip().lower(),
-            "terms": [t.strip().lower() for t in terms],
-        },
-        sort_keys=True,
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def format_wiki_context(sections: list[dict[str, Any]], max_chars: int = 14000) -> str:
-    parts: list[str] = []
-    used = 0
-    for sec in sections:
-        header = f"[{sec.get('page_title', 'Wiki')}] " + ", ".join(
-            sec.get("sections_found", [])
-        )
-        body = (sec.get("text") or "").strip()
-        chunk = f"{header}\n{body}\n\n"
-        if used + len(chunk) > max_chars:
-            chunk = chunk[: max(0, max_chars - used)]
-        if chunk:
-            parts.append(chunk)
-            used += len(chunk)
-        if used >= max_chars:
-            break
-    return "".join(parts)
-
-
-def write_dictfile(entries: list[LoreEntry], out_df: Path) -> None:
-    lines: list[str] = []
-    seen_heads: set[str] = set()
-
-    for entry in entries:
-        head = " ".join(entry.term.split()).strip()
-        if not head or head.lower() in seen_heads:
-            continue
-        seen_heads.add(head.lower())
-
-        lines.append(f"@ {head}")
-        for alias in entry.aliases:
-            clean_alias = " ".join(alias.split()).strip()
-            if clean_alias and clean_alias.lower() != head.lower():
-                lines.append(f"& {clean_alias}")
-
-        cat = html.escape(entry.category.strip() or "lore")
-        definition = html.escape(entry.short_def.strip())
-        spoiler_note = "" if entry.spoiler_safe else " <b>[check cutoff]</b>"
-        lines.append(f": <i>{cat}</i><br>{definition}{spoiler_note}")
-        lines.append("")
-
-    out_df.write_text("\n".join(lines), encoding="utf-8")
-
-
-def run_dictgen(df_path: Path, out_zip: Path, dictgen_bin: str) -> None:
-    out_zip.parent.mkdir(parents=True, exist_ok=True)
-    if out_zip.exists():
-        out_zip.unlink()
-    subprocess.run(
-        [dictgen_bin, "-I", "remove", "-o", str(out_zip), str(df_path)],
-        check=True,
-    )
-    if not zipfile.is_zipfile(out_zip):
-        out_zip.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"{dictgen_bin} did not create a valid ZIP dictionary. "
-            "The installed 'dictgen' is likely the unrelated zxcvbn/zxcvbn-c "
-            "utility. Use a Kobo-compatible dictionary generator and pass its "
-            "binary with --dictgen-bin."
-        )
-
-
-def default_dictgen_bin() -> str:
-    configured = os.environ.get("DICTGEN_BIN")
-    if configured:
-        return configured
-    project_bin = Path(__file__).resolve().parents[1] / ".venv" / "bin" / "dictgen-kobo"
-    if project_bin.is_file():
-        return str(project_bin)
-    return "dictgen"
 
 
 def parse_args() -> argparse.Namespace:
@@ -146,6 +27,17 @@ def parse_args() -> argparse.Namespace:
         "--cutoff", default="", help="Spoiler limit, e.g. 'Book 1 Ch 12'"
     )
     parser.add_argument("--terms", default="", help="Comma-separated focus terms")
+    parser.add_argument(
+        "--terms-file",
+        "--term-file",
+        dest="terms_file",
+        type=Path,
+        default=None,
+        help="Optional newline-separated terms",
+    )
+    parser.add_argument(
+        "--max-chunks", type=int, default=4, help="Max Gemini compilation chunks"
+    )
     parser.add_argument(
         "--wiki-url",
         default="https://en.wikipedia.org/w/api.php",
@@ -169,9 +61,30 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def load_terms(args: argparse.Namespace) -> list[str]:
+    terms = [
+        t.strip() for t in (getattr(args, "terms", "") or "").split(",") if t.strip()
+    ]
+    terms_file = getattr(args, "terms_file", None) or getattr(args, "term_file", None)
+    if terms_file:
+        terms_path = Path(terms_file)
+        if terms_path.is_file():
+            file_terms = [
+                line.strip()
+                for line in terms_path.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            ]
+            seen = {t.lower() for t in terms}
+            for item in file_terms:
+                if item.lower() not in seen:
+                    terms.append(item)
+                    seen.add(item.lower())
+    return terms
+
+
 def main() -> None:
     args = parse_args()
-    terms = [t.strip() for t in args.terms.split(",") if t.strip()]
+    terms = load_terms(args)
     cache_key = make_cache_key(
         args.title, args.author, args.cutoff, args.wiki_url, terms
     )
@@ -197,7 +110,7 @@ def main() -> None:
                 sources = json.loads(sources_json)
                 entries = [validate_entry(item) for item in json.loads(entries_json)]
             except (ValidationError, json.JSONDecodeError, TypeError):
-                entries = None  # Stale/corrupt cache row; regenerate cleanly
+                entries = None
 
         if entries is None:
             sections = get_lore_sections(args.title, api_url=args.wiki_url)
@@ -216,12 +129,13 @@ def main() -> None:
                     )
                     source_tier = "web_grounded"
 
-                entries = client.compile_entries_batch(
+                entries = client.compile_entries_chunked(
                     title=args.title,
                     author=args.author,
                     source_context=context,
                     terms=terms or None,
                     spoiler_cutoff=args.cutoff or None,
+                    max_chunks=max(1, args.max_chunks),
                 )
             finally:
                 client.close()
@@ -267,13 +181,19 @@ def main() -> None:
     json_path.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
     )
-    write_dictfile(entries, df_path)
+    alias_count = write_dictfile(entries, df_path)
 
     if not args.skip_dictgen:
         run_dictgen(df_path, zip_path, args.dictgen_bin)
-        print(f"Wrote {json_path}, {df_path}, and {zip_path} ({source_tier})")
+        print(
+            f"wrote {json_path}, {df_path} and {zip_path} "
+            f"({source_tier}, {len(entries)} entries, {alias_count} aliases)"
+        )
     else:
-        print(f"Wrote {json_path} and {df_path} ({source_tier})")
+        print(
+            f"wrote {json_path} and {df_path}"
+            f"({source_tier}, {len(entries)}, {alias_count} aliases)"
+        )
 
 
 if __name__ == "__main__":
