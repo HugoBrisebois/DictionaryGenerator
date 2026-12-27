@@ -1,13 +1,18 @@
 from __future__ import annotations
 
-from fnmatch import filterfalse
+import hashlib
+import html
 import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
-from pydantic import ValidationError, functional_serializers
-from pydantic_core.core_schema import NoneSchema, bool_schema
+from pydantic import ValidationError
 
 from core.ai import LoreClient, LoreEntry, merge_entries
 from core.wiki import API_URL, get_lore_sections
@@ -138,14 +143,46 @@ def run_dictgen(df_path: Path, out_zip: Path, dictgen_bin: str) -> None:
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     if out_zip.exists():
         out_zip.unlink()
-    subprocess.run(
-        [dictgen_bin, "-I", "remove", "-o", str(out_zip), str(df_path)],
-        check=True,
+
+    resolved_bin = shutil.which(dictgen_bin) if shutil.which(dictgen_bin) else dictgen_bin
+    if not Path(resolved_bin).is_file():
+        raise RuntimeError(
+            f"Dictionary generator binary not found: {dictgen_bin}. "
+            "Install dictgen-kobo or pass its path with --dictgen-bin."
+        )
+
+    help_result = subprocess.run(
+        [resolved_bin, "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
     )
+    help_text = help_result.stdout + help_result.stderr
+    if "dictgen v" not in help_text or "--output" not in help_text:
+        raise RuntimeError(
+            f"{dictgen_bin} is not the Kobo-compatible dictgen utility. "
+            "Install dictutil's dictgen-kobo binary and pass its path with "
+            "--dictgen-bin."
+        )
+
+    result = subprocess.run(
+        [resolved_bin, "-I", "remove", "-o", str(out_zip), str(df_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        out_zip.unlink(missing_ok=True)
+        detail = (result.stderr or result.stdout).strip()
+        raise RuntimeError(
+            f"dictgen failed with exit code {result.returncode}"
+            + (f": {detail}" if detail else "")
+        )
+
     if not zipfile.is_zipfile(out_zip):
         out_zip.unlink(missing_ok=True)
         raise RuntimeError(
-            f"{dictgen_bin} did not create a valid ZIP dictionary. "
+            f"{resolved_bin} did not create a valid ZIP dictionary. "
             "The installed 'dictgen' is likely the unrelated zxcvbn/zxcvbn-c "
             "utility. Use a Kobo-compatible dictionary generator and pass its "
             "binary with --dictgen-bin."
@@ -156,7 +193,7 @@ def default_dictgen_bin() -> str:
     configured = os.environ.get("DICTGEN_BIN")
     if configured:
         return configured
-    project_bin = Path(__file__).resolve().parents[1] / ".venv" / "bin" / "dictgen-kobo"
+    project_bin = Path(__file__).resolve().parents[2] / ".venv" / "bin" / "dictgen-kobo"
     if project_bin.is_file():
         return str(project_bin)
     return "dictgen"
@@ -207,14 +244,14 @@ def build_dictionary(
         )
 
         entries: list[LoreEntry] | None = None
-        source-tier = ""
+        source_tier = ""
         sources: list[str] = []
 
         if row:
             source_tier, sources_json, entries_json = row
             try:
-                source = json.loads(sources_json)
-                entries = [validate_entry(item) for item in json.load(entries_json)]
+                sources = json.loads(sources_json)
+                entries = [validate_entry(item) for item in json.loads(entries_json)]
                 cache_hit = True
                 log(f"cache hit ({source_tier}, {len(entries)} entries)")
             except (ValidationError, json.JSONDecodeError, TypeError):
@@ -265,7 +302,7 @@ def build_dictionary(
                     cfg.cutoff,
                     source_tier,
                     json.dumps(sources),
-                    json.dumps([dump_entry(e) for e in entires]),
+                    json.dumps([dump_entry(e) for e in entries]),
                 ),
             )
             conn.commit()
@@ -273,7 +310,7 @@ def build_dictionary(
         conn.close()
 
     slug = (
-        "".join(ch if ch.isalnum() else "_" for ch in cfg.tite.lower()).strip("_")
+        "".join(ch if ch.isalnum() else "_" for ch in cfg.title.lower()).strip("_")
         or "lore"
     )
     cfg.out_dir.mkdir(parents=True, exist_ok=True)
@@ -291,14 +328,14 @@ def build_dictionary(
         "entries": [dump_entry(e) for e in entries],
     }
     json_path.write_text(
-        json.dump(payload, indent=2, ensure_ascii=False), encoding-"utf-8"
+        json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
     )
     alias_count = write_dictfile(entries, df_path)
 
     compiled_zip: Path | None = None
     if not cfg.skip_dictgen:
         log(f"Running {dictgen_bin}")
-        run_ditgen(df_path, zip_path, dictgen_bin)
+        run_dictgen(df_path, zip_path, dictgen_bin)
         compiled_zip = zip_path
 
     return BuildResult(
@@ -307,6 +344,6 @@ def build_dictionary(
         alias_count=alias_count,
         json_path=json_path,
         df_path=df_path,
-        zip_path=zip_path,
+        zip_path=compiled_zip,
         cache_hit=cache_hit,
     )

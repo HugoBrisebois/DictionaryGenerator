@@ -30,6 +30,14 @@ when another supported Google credentials source is configured.
 
 ## Run
 
+Open the interactive terminal UI:
+
+```bash
+.venv/bin/python src/main.py --tui
+```
+
+Or run the command-line build directly:
+
 ```bash
 .venv/bin/python src/main.py \
   --title "The Hobbit" \

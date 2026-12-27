@@ -1,28 +1,26 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
-import html
-import json
-import os
-import sqlite3
-import subprocess
-import zipfile
 from pathlib import Path
-from typing import Any
 
-from pydantic import ValidationError
-
-from core.ai import LoreClient, LoreEntry, merge_entries
-from core.wiki import get_lore_sections
+from core.pipeline import (
+    BuildConfig,
+    build_dictionary,
+    default_dictgen_bin,
+)
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Build a Kobo custom lore dictionary via MediaWiki + Gemini."
     )
-    parser.add_argument("--title", required=True, help="Book or series title")
-    parser.add_argument("--author", required=True, help="Author name")
+    parser.add_argument(
+        "--tui",
+        action="store_true",
+        help="Open the interactive terminal user interface",
+    )
+    parser.add_argument("--title", help="Book or series title")
+    parser.add_argument("--author", help="Author name")
     parser.add_argument(
         "--cutoff", default="", help="Spoiler limit, e.g. 'Book 1 Ch 12'"
     )
@@ -84,116 +82,34 @@ def load_terms(args: argparse.Namespace) -> list[str]:
 
 def main() -> None:
     args = parse_args()
-    terms = load_terms(args)
-    cache_key = make_cache_key(
-        args.title, args.author, args.cutoff, args.wiki_url, terms
-    )
+    if args.tui:
+        from tui import LoreDictTui
 
-    conn = init_db(args.db)
-    try:
-        row = (
-            None
-            if args.refresh
-            else conn.execute(
-                "SELECT source_tier, sources_json, entries_json FROM lore_cache WHERE cache_key = ?",
-                (cache_key,),
-            ).fetchone()
+        LoreDictTui().run()
+        return
+    if not args.title or not args.author:
+        raise SystemExit("the following arguments are required: --title, --author")
+    result = build_dictionary(
+        BuildConfig(
+            title=args.title,
+            author=args.author,
+            cutoff=args.cutoff,
+            terms=load_terms(args),
+            wiki_url=args.wiki_url,
+            max_chunks=args.max_chunks,
+            out_dir=args.out_dir,
+            db_path=args.db,
+            dictgen_bin=args.dictgen_bin,
+            refresh=args.refresh,
+            skip_dictgen=args.skip_dictgen,
         )
-
-        entries: list[LoreEntry] | None = None
-        source_tier = ""
-        sources: list[str] = []
-
-        if row:
-            source_tier, sources_json, entries_json = row
-            try:
-                sources = json.loads(sources_json)
-                entries = [validate_entry(item) for item in json.loads(entries_json)]
-            except (ValidationError, json.JSONDecodeError, TypeError):
-                entries = None
-
-        if entries is None:
-            sections = get_lore_sections(args.title, api_url=args.wiki_url)
-            context = format_wiki_context(sections)
-
-            client = LoreClient()
-            try:
-                if len(context.strip()) >= 500:
-                    source_tier = "mediawiki"
-                    sources = [args.wiki_url]
-                else:
-                    context, sources = client.research_lore_brief(
-                        title=args.title,
-                        author=args.author,
-                        spoiler_cutoff=args.cutoff or None,
-                    )
-                    source_tier = "web_grounded"
-
-                entries = client.compile_entries_chunked(
-                    title=args.title,
-                    author=args.author,
-                    source_context=context,
-                    terms=terms or None,
-                    spoiler_cutoff=args.cutoff or None,
-                    max_chunks=max(1, args.max_chunks),
-                )
-            finally:
-                client.close()
-
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO lore_cache
-                    (cache_key, title, author, cutoff, source_tier, sources_json, entries_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    cache_key,
-                    args.title,
-                    args.author,
-                    args.cutoff,
-                    source_tier,
-                    json.dumps(sources),
-                    json.dumps([dump_entry(e) for e in entries]),
-                ),
-            )
-            conn.commit()
-    finally:
-        conn.close()
-
-    slug = (
-        "".join(ch if ch.isalnum() else "_" for ch in args.title.lower()).strip("_")
-        or "lore"
     )
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-
-    json_path = args.out_dir / f"{slug}_entries.json"
-    df_path = args.out_dir / f"{slug}.df"
-    zip_path = args.out_dir / f"dicthtml-{slug}.zip"
-
-    payload = {
-        "title": args.title,
-        "author": args.author,
-        "cutoff": args.cutoff,
-        "source_tier": source_tier,
-        "sources": sources,
-        "entries": [dump_entry(e) for e in entries],
-    }
-    json_path.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+    zip_info = f", {result.zip_path}" if result.zip_path else ""
+    print(
+        f"Wrote {result.json_path}, {result.df_path}{zip_info} "
+        f"({result.source_tier}, {len(result.entries)} entries, "
+        f"{result.alias_count} aliases)"
     )
-    alias_count = write_dictfile(entries, df_path)
-
-    if not args.skip_dictgen:
-        run_dictgen(df_path, zip_path, args.dictgen_bin)
-        print(
-            f"wrote {json_path}, {df_path} and {zip_path} "
-            f"({source_tier}, {len(entries)} entries, {alias_count} aliases)"
-        )
-    else:
-        print(
-            f"wrote {json_path} and {df_path}"
-            f"({source_tier}, {len(entries)}, {alias_count} aliases)"
-        )
 
 
 if __name__ == "__main__":
