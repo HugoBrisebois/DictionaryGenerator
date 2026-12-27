@@ -144,7 +144,9 @@ def run_dictgen(df_path: Path, out_zip: Path, dictgen_bin: str) -> None:
     if out_zip.exists():
         out_zip.unlink()
 
-    resolved_bin = shutil.which(dictgen_bin) if shutil.which(dictgen_bin) else dictgen_bin
+    resolved_bin = (
+        shutil.which(dictgen_bin) if shutil.which(dictgen_bin) else dictgen_bin
+    )
     if not Path(resolved_bin).is_file():
         raise RuntimeError(
             f"Dictionary generator binary not found: {dictgen_bin}. "
@@ -213,6 +215,7 @@ class BuildConfig:
     refresh: bool = False
     skip_dictgen: bool = False
 
+
 @dataclass
 class BuildResult:
     source_tier: str
@@ -222,6 +225,7 @@ class BuildResult:
     df_path: Path
     zip_path: Path | None
     cache_hit: bool
+
 
 def build_dictionary(
     cfg: BuildConfig,
@@ -346,4 +350,38 @@ def build_dictionary(
         df_path=df_path,
         zip_path=compiled_zip,
         cache_hit=cache_hit,
+    )
+
+
+def recompile_from_json(
+    json_path: Path,
+    out_dir: Path,
+    dictgen_bin: str,
+    skip_dictgen: bool = False,
+    log: Callable[[str], None] = print,
+) -> BuildResult:
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    entries = [validate_entry(item) for item in payload.get("entries", [])]
+    slug = json_path.stem.removesuffix("_entries") or "lore"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    df_path = out_dir / f"{slug}.df"
+    zip_path = out_dir / f"dicthtml-{slug}.zip"
+    alias_count = write_dictfile(entries, df_path)
+    log(f"Reqrote {df_path} ({len(entries)} entries, {alias_count} aliases)")
+
+    compiled_zip: Path | None = None
+    if not skip_dictgen:
+        run_dictgen(df_path, zip_path, dictgen_bin)
+        compiled_zip = zip_path
+        log(f"Compiled {zip_path}")
+
+    return BuildResult(
+        source_tier=payload.get("source_tier", "json_edit"),
+        entries=entries,
+        alias_count=alias_count,
+        json_path=json_path,
+        df_path=df_path,
+        zip_path=compiled_zip,
+        cache_hit=True,
     )
