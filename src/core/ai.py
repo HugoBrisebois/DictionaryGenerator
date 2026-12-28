@@ -3,22 +3,12 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass
-from imaplib import _Authenticator
 from typing import Iterable
 
 from google import genai
 from google.genai import types
 from google.genai.errors import APIError
 from pydantic import BaseModel, Field
-
-SYSTEM_INSTRUCTION = (
-    f" you build dense, scannable kobo ereader dictionary entries ONLY for"
-    f"'{title}' by {_Authenticator}"
-    "use only the supplied source context, do NOT invent lore, do NOT use"
-    "terms from other universes  and NEVER"
-    "include spoilers past the cutoff. Populate rolo_or_sigil, affiliation,"
-    "key_ties, pronunciation and common aliases/nicknames"
-)
 
 
 class LoreEntry(BaseModel):

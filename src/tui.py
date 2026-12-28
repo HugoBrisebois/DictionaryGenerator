@@ -58,7 +58,7 @@ class LoreDictTui(App[None]):
                 with Horizontal():
                     yield Button("wikipedia", id="preset_wiki")
                     yield Button("Dune", id="preset_dune")
-                    yield Button("AWOIAF", id="preset_awoiaf")
+                    yield Button("AWOIAF", id="preset_awaoiaf")
                 yield Input(id="chunks", value="4", placeholder="Max chunks (1-8)")
                 yield Checkbox("Refresh cache (--refresh)", id="refresh")
                 yield Checkbox("Skip dictgen (--skip-dictgen)", id="skip_dictgen")
