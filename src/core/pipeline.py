@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import zipfile
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -195,6 +196,10 @@ def default_dictgen_bin() -> str:
     configured = os.environ.get("DICTGEN_BIN")
     if configured:
         return configured
+    if getattr(sys, "frozen", False):
+        packaged_bin = Path(sys._MEIPASS) / "bin" / "dictgen-kobo"
+        if packaged_bin.is_file():
+            return str(packaged_bin)
     project_bin = Path(__file__).resolve().parents[2] / ".venv" / "bin" / "dictgen-kobo"
     if project_bin.is_file():
         return str(project_bin)
