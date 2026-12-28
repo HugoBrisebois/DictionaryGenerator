@@ -6,7 +6,9 @@ compile dictionary entries in a Kobo-readable `.df` format.
 
 ## Screenshots
 
-Screenshots will be added here.
+<img width="1920" height="950" alt="Screenshot From 2026-12-28 13-25-53" src="https://github.com/user-attachments/assets/06204efd-ad74-4c81-916a-71f3ea8a17cb" />
+<img width="1920" height="950" alt="Screenshot From 2026-12-28 13-39-27" src="https://github.com/user-attachments/assets/37cd1879-96d8-4a43-98a9-db1a71770f7a" />
+
 
 ## Download the AppImage
 
@@ -16,7 +18,7 @@ The easiest way to use Dictionary Generator on Linux is to download the
 ```bash
 chmod +x DictionaryGenerator-x86_64.AppImage
 ./DictionaryGenerator-x86_64.AppImage --tui
-```
+``` README is the first 
 
 The AppImage includes its own Kobo-compatible `dictgen` binary, so no separate
 dictgen installation is required.
